@@ -192,7 +192,8 @@ flowchart LR
     shop --> outlet
 ```
 
-The host registers them, each with the engines it depends on, and the coordinator derives the start order:
+The arrows point from an engine to the engines that need it, so the graph reads in start order. The host registers
+them, each with the engines it depends on, and the coordinator derives the start order:
 
 ```csharp
 var coordinator = new EngineCoordinator("web shop", logger, applicationToken);
@@ -226,8 +227,9 @@ await coordinator.ShutdownAsync();                                 // stops the 
 ```
 
 `GetEngineAsync` starts the coordinator if nothing has started it yet, so the first lookup starts all five engines,
-each once the engines it depends on are Ready, and returns as soon as `payment` is. The restart policies cover the engines' lifecycle tasks: a database that cannot be reached is
-retried by `RestartPolicy.Critical`, and the engines that depend on it wait. Engines without a policy of their own get
+each once the engines it depends on are Ready, and returns as soon as `payment` is. The restart policies cover the
+engines' lifecycle tasks: a database that cannot be reached is retried by `RestartPolicy.Critical` (three restarts in
+a row, then it gives up), and the engines that depend on it wait. Engines without a policy of their own get
 `RestartPolicy.Default`.
 
 Inside one engine, the work is a task graph of its own. `shop` and `outlet` are the same `ShopEngine` class; the outlet
