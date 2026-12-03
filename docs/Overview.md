@@ -176,6 +176,106 @@ classDiagram
     note for IReplacesPreviousEngine "Optional: implemented by an engine that takes over\nwhat its predecessor loaded in a generation switch"
 ```
 
+### A worked example
+
+A small web shop. Five engines: a `database`, a `payment` service that needs it, a `monitor` that watches payments,
+the main `shop`, and an `outlet` that sells a selection of the main shop's catalogue.
+
+```mermaid
+flowchart LR
+    database --> payment
+    payment --> monitor
+    database --> shop
+    payment --> shop
+    database --> outlet
+    payment --> outlet
+    shop --> outlet
+```
+
+The host registers them, each with the engines it depends on, and the coordinator derives the start order:
+
+```csharp
+var coordinator = new EngineCoordinator("web shop", logger, applicationToken);
+
+coordinator.RegisterEngine("database", ct => Task.FromResult<IEngine>(new DatabaseEngine(logger)))
+  .SetContextFactory(ct => Task.FromResult<IEngineContext>(new ConnectionContext(connectionString)))
+  .SetRestartPolicy(RestartPolicy.Critical);
+
+coordinator.RegisterEngine("payment", ct => Task.FromResult<IEngine>(new PaymentEngine(logger)))
+  .SetRestartPolicy(RestartPolicy.External)
+  .AddDependsOn("database");
+
+// Not required for running: the shop opens without it, and EnsureReadyAsync does not wait for it.
+coordinator.RegisterEngine("monitor", ct => Task.FromResult<IEngine>(new MonitorEngine(logger)),
+    requiredForRunning: false)
+  .AddDependsOn("payment");
+
+coordinator.RegisterEngine("shop", ct => Task.FromResult<IEngine>(new ShopEngine(logger)))
+  .AddDependsOn("database")
+  .AddDependsOn("payment");
+
+coordinator.RegisterEngine("outlet", ct => Task.FromResult<IEngine>(new ShopEngine(logger)))
+  .AddDependsOn("database")
+  .AddDependsOn("payment")
+  .AddDependsOn("shop");
+
+var payment = await coordinator.GetEngineAsync("payment", 30_000); // null if not Ready within 30 s
+await coordinator.EnsureReadyAsync();                              // every engine required for running is Ready
+// ... the application runs ...
+await coordinator.ShutdownAsync();                                 // stops the engines, dependents first
+```
+
+`GetEngineAsync` starts the coordinator if nothing has started it yet, so the first lookup starts all five engines,
+each once the engines it depends on are Ready, and returns as soon as `payment` is. The restart policies cover the engines' lifecycle tasks: a database that cannot be reached is
+retried by `RestartPolicy.Critical`, and the engines that depend on it wait. Engines without a policy of their own get
+`RestartPolicy.Default`.
+
+Inside one engine, the work is a task graph of its own. `shop` and `outlet` are the same `ShopEngine` class; the outlet
+finds the main shop in its context and takes the basic catalogue from there instead of loading it:
+
+```csharp
+public sealed class ShopEngine(ILogger logger) : BaseEngine(logger)
+{
+  protected override void SetUpTasks()
+  {
+    var licence = CreateTask("Check licence", CheckLicenceAsync);
+    var rules = CreateTask("Load rules", LoadRulesAsync).AddDependsOn(licence);
+
+    // Null for the main shop: "shop" is a dependency of the outlet only.
+    var mainShop = Context.GetUnderlyingEngine("shop") as ShopEngine;
+    var basic = mainShop == null
+      ? CreateTask("Load basic catalogue", LoadBasicCatalogueAsync).SetRecovery(RestartPolicy.Default)
+      : CreateTask("Copy basic catalogue", ct => CopyBasicCatalogueAsync(mainShop, ct));
+    basic.AddDependsOn(licence);
+
+    var delta = CreateTask("Load delta catalogue", LoadDeltaCatalogueAsync).AddDependsOn(basic);
+    var stock = CreateTask("Load stock", LoadStockAsync).AddDependsOn(delta);
+    var prices = CreateTask("Load prices", LoadPricesAsync).AddDependsOn(rules).AddDependsOn(stock);
+    CreateTask("Build search index", BuildIndexAsync).AddDependsOn(prices);
+
+    // Keeps running once the shop is Ready; the engine does not wait for it.
+    CreateTask("Refresh stock", RefreshStockLoopAsync, requiredForRunning: false).AddDependsOn(stock);
+  }
+
+  // CheckLicenceAsync, LoadRulesAsync and the other workers: Func<CancellationToken, Task>.
+}
+```
+
+```mermaid
+flowchart LR
+    licence["Check licence"] --> rules["Load rules"]
+    licence --> basic["Load basic catalogue<br/>(outlet: copy from shop)"]
+    basic --> delta["Load delta catalogue"]
+    delta --> stock["Load stock"]
+    rules --> prices["Load prices"]
+    stock --> prices
+    prices --> index["Build search index"]
+    stock -.-> refresh["Refresh stock<br/>(not required for running)"]
+```
+
+`Load rules` and the catalogue run side by side. The engine is Ready once `Build search index` has completed; a failed
+`Load basic catalogue` is retried by its own policy without redoing `Check licence`.
+
 ---
 
 ## Core Concepts
